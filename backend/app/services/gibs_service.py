@@ -17,7 +17,7 @@ import numpy as np
 from PIL import Image
 from scipy.ndimage import gaussian_filter
 
-from app.config import get_settings
+from app.config import IS_VERCEL, get_settings
 from app.services.data_bootstrap import download_file_if_missing
 from app.services.raster_engine import PALETTES, build_palette_lut
 
@@ -89,7 +89,10 @@ def _parse_date_prefix(val: str) -> date | None:
 def load_gibs_capabilities() -> dict[str, GibsLayerSpec]:
     settings = get_settings()
     caps_path = settings.cache_dir / "gibs_capabilities_3857.xml"
-    if not caps_path.exists():
+    xml_source: Any = None
+    if caps_path.exists() and caps_path.stat().st_size > 1024:
+        xml_source = caps_path
+    else:
         try:
             r = httpx.get(
                 f"{settings.nasa_gibs_wmts_base}/epsg3857/best/1.0.0/WMTSCapabilities.xml",
@@ -97,14 +100,22 @@ def load_gibs_capabilities() -> dict[str, GibsLayerSpec]:
                 follow_redirects=True,
             )
             r.raise_for_status()
-            caps_path.write_text(r.text, encoding="utf-8")
+            if IS_VERCEL:
+                # Parse directly in memory on ephemeral serverless containers (saves 6.2 MB /tmp)
+                xml_source = io.BytesIO(r.content)
+            else:
+                try:
+                    caps_path.write_text(r.text, encoding="utf-8")
+                    xml_source = caps_path
+                except OSError:
+                    xml_source = io.BytesIO(r.content)
         except Exception as exc:
             logger.warning("Unable to load NASA GIBS WMTSCapabilities: %s", exc)
             return {}
 
     specs: dict[str, GibsLayerSpec] = {}
     layer_tag = f"{{{WMTS_NS['wmts']}}}Layer"
-    for _event, layer in ET.iterparse(caps_path, events=("end",)):
+    for _event, layer in ET.iterparse(xml_source, events=("end",)):
         if layer.tag != layer_tag:
             continue
         ident_el = layer.find("ows:Identifier", WMTS_NS)
@@ -324,7 +335,7 @@ async def fetch_gibs_tile(
         / str(x)
         / f"{y}.{spec.extension}"
     )
-    if tile_cache_path.exists() and tile_cache_path.stat().st_size > 0:
+    if not IS_VERCEL and tile_cache_path.exists() and tile_cache_path.stat().st_size > 0:
         return tile_cache_path.read_bytes(), spec.format_mime, resolved_date
 
     url = (
@@ -342,8 +353,12 @@ async def fetch_gibs_tile(
     resp.raise_for_status()
     content = resp.content
 
-    tile_cache_path.parent.mkdir(parents=True, exist_ok=True)
-    tile_cache_path.write_bytes(content)
+    if not IS_VERCEL:
+        try:
+            tile_cache_path.parent.mkdir(parents=True, exist_ok=True)
+            tile_cache_path.write_bytes(content)
+        except OSError:
+            pass
     return content, spec.format_mime, resolved_date
 
 

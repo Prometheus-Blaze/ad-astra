@@ -13,7 +13,7 @@ from PIL import Image, ImageDraw
 from scipy.ndimage import distance_transform_edt, gaussian_filter
 from shapely.geometry import GeometryCollection, MultiPolygon, Polygon, shape
 
-from app.config import get_settings
+from app.config import IS_VERCEL, get_settings
 from app.schemas import EpistemicType, PaleoLayerSummary, PaleoPeriod, PaleoTimeseriesBundle
 from app.services.data_bootstrap import download_file_if_missing, ensure_dataset_file
 from app.services.raster_engine import tile_xy_to_lat_lon_grid
@@ -563,23 +563,35 @@ def get_paleo_period_by_id(period_id: str) -> PaleoPeriod | None:
     return None
 
 
+@lru_cache(maxsize=8)
 def get_paleo_coastlines_geojson(period_id: str) -> dict[str, Any]:
     period = get_paleo_period_by_id(period_id)
     if period is None:
         raise KeyError(f"Paleo period '{period_id}' not found")
     age_ma = period.gplates_age_ma
     settings = get_settings()
-    paleo_dir = settings.cache_dir / "gplates"
-    paleo_dir.mkdir(parents=True, exist_ok=True)
-    # Match exact filename from bootstrap
     key = int(age_ma) if float(age_ma).is_integer() else age_ma
-    path = paleo_dir / f"coastlines_{key}Ma.geojson"
-    if not path.exists():
-        url = f"{settings.gplates_api_base}/reconstruct/coastlines/?time={age_ma}&model=PALEOMAP"
+    path = settings.cache_dir / "gplates" / f"coastlines_{key}Ma.geojson"
+    if path.exists() and path.stat().st_size > 128:
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    url = f"{settings.gplates_api_base}/reconstruct/coastlines/?time={age_ma}&model=PALEOMAP"
+    if not IS_VERCEL:
         ok = download_file_if_missing(url, path, timeout=45.0)
-        if not ok:
-            raise RuntimeError(f"Unable to retrieve GPlates coastlines for {age_ma} Ma")
-    return json.loads(path.read_text(encoding="utf-8"))
+        if ok and path.exists():
+            return json.loads(path.read_text(encoding="utf-8"))
+    try:
+        r = httpx.get(url, timeout=45.0, follow_redirects=True)
+        r.raise_for_status()
+        payload = r.json()
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(r.text, encoding="utf-8")
+        except OSError:
+            pass
+        return payload
+    except Exception as exc:
+        raise RuntimeError(f"Unable to retrieve GPlates coastlines for {age_ma} Ma: {exc}") from exc
 
 
 def get_paleo_overlay_features(period_id: str) -> dict[str, Any]:
@@ -712,7 +724,7 @@ def _blend_biome(
     return base_rgb * (1.0 - w) + tgt * w
 
 
-@lru_cache(maxsize=8)
+@lru_cache(maxsize=4)
 def _build_paleo_atlas_array(period_id: str) -> np.ndarray:
     """
     Synthesize a reconstructed paleogeographic terrain + bathymetry + biome equirectangular RGB array
@@ -724,9 +736,7 @@ def _build_paleo_atlas_array(period_id: str) -> np.ndarray:
         raise KeyError(f"Paleo period '{period_id}' not found")
 
     settings = get_settings()
-    gplates_dir = settings.cache_dir / "gplates"
-    gplates_dir.mkdir(parents=True, exist_ok=True)
-    cached_png = gplates_dir / f"terrain_{period_id}_v2.png"
+    cached_png = settings.cache_dir / "gplates" / f"terrain_{period_id}_v2.png"
     if cached_png.exists() and cached_png.stat().st_size > 1024:
         return np.array(Image.open(cached_png).convert("RGB"), dtype=np.uint8)
 
@@ -908,7 +918,12 @@ def _build_paleo_atlas_array(period_id: str) -> np.ndarray:
 
     combined = np.where(land_mask[..., None], land_shaded, ocean_rgb)
     atlas_u8 = np.clip(np.round(combined), 0, 255).astype(np.uint8)
-    Image.fromarray(atlas_u8, mode="RGB").save(cached_png, format="PNG", compress_level=3)
+    if not IS_VERCEL:
+        try:
+            cached_png.parent.mkdir(parents=True, exist_ok=True)
+            Image.fromarray(atlas_u8, mode="RGB").save(cached_png, format="PNG", compress_level=3)
+        except OSError:
+            pass
     return atlas_u8
 
 

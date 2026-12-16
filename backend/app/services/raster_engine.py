@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import math
+import threading
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -13,6 +14,8 @@ from scipy.ndimage import gaussian_filter
 
 from app.config import get_settings
 from app.services.data_bootstrap import ensure_dataset_file
+
+_nc_lock = threading.Lock()
 
 # Harmonized scientific atlas palettes as RGBA stops [(t in 0..1, (R, G, B))]
 PALETTES: dict[str, dict[str, Any]] = {
@@ -190,8 +193,9 @@ def _load_grid_meta(layer_id: str, auto_download: bool = True) -> tuple[xr.Datas
 
 @lru_cache(maxsize=8)
 def get_netcdf_available_dates(layer_id: str, auto_download: bool = True) -> list[str]:
-    ds, _, _, _, _ = _load_grid_meta(layer_id, auto_download=auto_download)
-    times = ds["time"].values
+    with _nc_lock:
+        ds, _, _, _, _ = _load_grid_meta(layer_id, auto_download=auto_download)
+        times = ds["time"].values
     out: list[str] = []
     for t in times:
         ts = np.datetime_as_string(np.datetime64(t, "D"))
@@ -224,12 +228,13 @@ def resolve_netcdf_time_index(layer_id: str, requested_date: str | None) -> tupl
 def _extract_global_grid_by_idx(
     layer_id: str, idx: int, actual_date: str
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, str]:
-    ds, var_name, _, _, _ = _load_grid_meta(layer_id)
-    da = ds[var_name].isel(time=idx)
+    with _nc_lock:
+        ds, var_name, _, _, _ = _load_grid_meta(layer_id)
+        da = ds[var_name].isel(time=idx)
 
-    lats = da["lat"].values.astype(np.float64)
-    lons = da["lon"].values.astype(np.float64)
-    vals = da.values.astype(np.float64)
+        lats = da["lat"].values.astype(np.float64)
+        lons = da["lon"].values.astype(np.float64)
+        vals = da.values.astype(np.float64)
 
     # Ensure ascending latitude
     if lats[0] > lats[-1]:
@@ -479,13 +484,14 @@ def extract_netcdf_point_timeseries(
     lon: float,
     annual_mean: bool = False,
 ) -> tuple[list[dict[str, Any]], str]:
-    ds, var_name, _, _, _ = _load_grid_meta(layer_id)
-    lons = ds["lon"].values.astype(np.float64)
-    # Match dataset lon convention (either 0..360 or -180..180)
-    target_lon = (lon % 360.0) if np.max(lons) > 180.0 else _normalize_lon_to_180(np.array([lon]))[0]
-    series = ds[var_name].sel(lat=lat, lon=target_lon, method="nearest")
-    times = series["time"].values
-    vals = series.values.astype(np.float64)
+    with _nc_lock:
+        ds, var_name, _, _, _ = _load_grid_meta(layer_id)
+        lons = ds["lon"].values.astype(np.float64)
+        # Match dataset lon convention (either 0..360 or -180..180)
+        target_lon = (lon % 360.0) if np.max(lons) > 180.0 else _normalize_lon_to_180(np.array([lon]))[0]
+        series = ds[var_name].sel(lat=lat, lon=target_lon, method="nearest")
+        times = series["time"].values
+        vals = series.values.astype(np.float64)
 
     points: list[dict[str, Any]] = []
     if annual_mean:
@@ -536,11 +542,12 @@ def render_pattern_scaled_warming_tile(
     nc_path = settings.cache_dir / "gistemp1200_GHCNv4_ERSSTv5.nc"
     if nc_path.exists():
         # Use actual recent 2015-2024 vs 1951-1980 GISTEMP observed warming pattern normalized to global mean
-        ds = _open_netcdf_dataset(str(nc_path))
-        recent = ds["tempanomaly"].isel(time=slice(-120, None)).mean(dim="time", skipna=True)
-        src_lats = recent["lat"].values.astype(np.float64)
-        src_lons = _normalize_lon_to_180(recent["lon"].values.astype(np.float64))
-        vals = recent.values.astype(np.float64)
+        with _nc_lock:
+            ds = _open_netcdf_dataset(str(nc_path))
+            recent = ds["tempanomaly"].isel(time=slice(-120, None)).mean(dim="time", skipna=True)
+            src_lats = recent["lat"].values.astype(np.float64)
+            src_lons = _normalize_lon_to_180(recent["lon"].values.astype(np.float64))
+            vals = recent.values.astype(np.float64)
         if src_lats[0] > src_lats[-1]:
             src_lats = src_lats[::-1]
             vals = vals[::-1, :]

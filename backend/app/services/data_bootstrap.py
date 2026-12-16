@@ -4,6 +4,7 @@ import gzip
 import logging
 import shutil
 import threading
+import zlib
 from pathlib import Path
 import httpx
 
@@ -108,10 +109,33 @@ def download_file_if_missing(url: str, target_path: Path, timeout: float = 120.0
         return False
 
 
+def _ensure_disk_headroom(cache: Path, exclude_names: set[str] | None = None, min_free_mb: float = 80.0) -> None:
+    """Keep serverless /tmp healthy by evicting non-essential caches when disk headroom drops."""
+    if not IS_VERCEL:
+        return
+    try:
+        free_mb = shutil.disk_usage(cache).free / 1048576.0
+        if free_mb >= min_free_mb:
+            return
+        exclude = exclude_names or set()
+        for sub in ("tiles", "gplates"):
+            d = cache / sub
+            if d.exists():
+                for p in d.rglob("*.png"):
+                    p.unlink(missing_ok=True)
+                for p in d.rglob("*.jpg"):
+                    p.unlink(missing_ok=True)
+        for nc in cache.glob("*.nc*"):
+            if nc.name not in exclude:
+                nc.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def ensure_dataset_file(filename: str, timeout: float = 120.0) -> Path:
     """
-    Resolve a scientific dataset in cache_dir, fetching & gunzipping on demand
-    so ephemeral /tmp serverless environments (e.g. Vercel) work on cold start.
+    Resolve a scientific dataset in cache_dir, fetching & stream-gunzipping on demand
+    so ephemeral /tmp serverless environments (e.g. Vercel) avoid double disk usage.
     """
     cache = get_settings().cache_dir
     target = cache / filename
@@ -133,20 +157,40 @@ def ensure_dataset_file(filename: str, timeout: float = 120.0) -> Path:
     with _get_lock(key):
         if target.exists() and target.stat().st_size > 128:
             return target
+
+        _ensure_disk_headroom(cache, exclude_names={filename, key})
+
+        if "extract_to" in meta:
+            extracted_path = cache / meta["extract_to"]
+            if extracted_path.exists() and extracted_path.stat().st_size >= 1024:
+                return extracted_path
+            extracted_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_out = extracted_path.with_suffix(extracted_path.suffix + ".part")
+            try:
+                decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                with httpx.Client(timeout=timeout, follow_redirects=True) as client:
+                    with client.stream("GET", meta["url"]) as resp:
+                        resp.raise_for_status()
+                        with open(tmp_out, "wb") as fp:
+                            for chunk in resp.iter_bytes(chunk_size=65536):
+                                if chunk:
+                                    fp.write(decomp.decompress(chunk))
+                            tail = decomp.flush()
+                            if tail:
+                                fp.write(tail)
+                tmp_out.replace(extracted_path)
+                return extracted_path
+            except Exception as exc:
+                if tmp_out.exists():
+                    tmp_out.unlink(missing_ok=True)
+                raise FileNotFoundError(
+                    f"Failed to stream-download/extract {meta['description']} from {meta['url']}: {exc}"
+                ) from exc
+
         raw_target = cache / key
         ok = download_file_if_missing(meta["url"], raw_target, timeout=timeout)
         if not ok:
             raise FileNotFoundError(f"Failed to download {meta['description']} from {meta['url']}")
-        if "extract_to" in meta:
-            extracted_path = cache / meta["extract_to"]
-            if not extracted_path.exists() or extracted_path.stat().st_size < 1024:
-                tmp_out = extracted_path.with_suffix(extracted_path.suffix + ".part")
-                with gzip.open(raw_target, "rb") as gz_in, open(tmp_out, "wb") as out_f:
-                    shutil.copyfileobj(gz_in, out_f)
-                tmp_out.replace(extracted_path)
-            if IS_VERCEL and raw_target.exists():
-                raw_target.unlink(missing_ok=True)
-            return extracted_path
         return raw_target
 
 

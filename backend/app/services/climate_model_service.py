@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import json
 import logging
 from functools import lru_cache
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -10,11 +12,12 @@ from fair import FAIR
 from fair.interface import fill, initialise
 from fair.io import read_properties
 
-from app.config import get_settings
+from app.config import BASE_DIR, get_settings
 from app.schemas import ScenarioCreateRequest
 from app.services.data_bootstrap import ensure_dataset_file
 
 logger = logging.getLogger(__name__)
+APP_DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 
 
 BASELINE_PATHWAY_META: dict[str, dict[str, str]] = {
@@ -55,11 +58,27 @@ RESTORATION_PARAMS = {
 
 
 @lru_cache(maxsize=1)
-def _load_calibrated_ensemble_files() -> tuple[pd.DataFrame, str]:
+def _load_calibrated_ensemble_files() -> tuple[pd.DataFrame, str, str]:
+    bundled_params = APP_DATA_DIR / "calibrated_constrained_parameters_calibration1.4.1.csv"
+    bundled_species = APP_DATA_DIR / "species_configs_properties_calibration1.4.1.csv"
+    if bundled_params.exists() and bundled_species.exists():
+        return pd.read_csv(bundled_params, index_col=0), str(bundled_params), str(bundled_species)
     params_path = ensure_dataset_file("calibrated_constrained_parameters_calibration1.4.1.csv")
     species_path = ensure_dataset_file("species_configs_properties_calibration1.4.1.csv")
     df_configs = pd.read_csv(params_path, index_col=0)
-    return df_configs, str(species_path)
+    return df_configs, str(params_path), str(species_path)
+
+
+@lru_cache(maxsize=1)
+def _load_rcmip_seed_bundle() -> tuple[dict[str, Any], Any] | None:
+    seed_path = APP_DATA_DIR / "rcmip_v510_fair_seed.npz"
+    if not seed_path.exists():
+        return None
+    npz = np.load(seed_path, allow_pickle=False)
+    meta = json.loads(str(npz["_meta"]))
+    data = {k: npz[k].copy() for k in npz.files if k != "_meta"}
+    npz.close()
+    return meta, data
 
 
 @lru_cache(maxsize=10)
@@ -67,10 +86,32 @@ def _get_rcmip_template_arrays(
     baseline_pathway: str, end_year: int
 ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray], dict[str, np.ndarray]]:
     """
-    Load official RCMIP v5.1.0 baseline emissions, concentrations, and forcings once per (pathway, end_year)
-    via a lightweight 1-config template FAIR instance so subsequent scenario runs are fast.
+    Load official RCMIP v5.1.0 baseline emissions, concentrations, and forcings once per (pathway, end_year).
+    Prefers bundled pre-extracted seed (0 MB /tmp overhead, <5 ms load) and falls back to FaIR's Pooch RCMIP loader.
     """
-    _, species_path = _load_calibrated_ensemble_files()
+    n_points = int(end_year - 1750)
+    n_bounds = n_points + 1
+    seed = _load_rcmip_seed_bundle()
+    if seed is not None:
+        meta, arrays = seed
+        emis_map: dict[str, np.ndarray] = {}
+        conc_map: dict[str, np.ndarray] = {}
+        forc_map: dict[str, np.ndarray] = {}
+        for sp in meta["species"]:
+            mode = meta["modes"].get(sp)
+            key = f"{baseline_pathway}|||{mode}|||{sp}"
+            if key not in arrays:
+                continue
+            arr = arrays[key]
+            if mode == "emissions":
+                emis_map[sp] = arr[:n_points].copy()
+            elif mode == "concentration":
+                conc_map[sp] = arr[:n_bounds].copy()
+            elif mode == "forcing":
+                forc_map[sp] = arr[:n_bounds].copy()
+        return emis_map, conc_map, forc_map
+
+    _, _, species_path = _load_calibrated_ensemble_files()
     tpl = FAIR(ch4_method="Thornhill2021")
     tpl.define_time(1750, end_year, 1)
     tpl.define_scenarios([baseline_pathway])
@@ -178,7 +219,7 @@ def run_fair_climate_scenario(req: ScenarioCreateRequest) -> dict[str, Any]:
     if req.end_year < req.target_year:
         raise ValueError("end_year must be >= target_year")
 
-    df_configs, species_path = _load_calibrated_ensemble_files()
+    df_configs, params_path, species_path = _load_calibrated_ensemble_files()
     step = max(1, len(df_configs) // req.ensemble_size)
     selected_configs = list(df_configs.index[::step])[: req.ensemble_size]
 
@@ -240,8 +281,7 @@ def run_fair_climate_scenario(req: ScenarioCreateRequest) -> dict[str, Any]:
         if co_specie in emis_map:
             fill(f.emissions, (emis_map[co_specie] * aerosol_ramp)[:, None], specie=co_specie, scenario="custom_scenario")
 
-    params_path = get_settings().cache_dir / "calibrated_constrained_parameters_calibration1.4.1.csv"
-    f.override_defaults(str(params_path))
+    f.override_defaults(params_path)
     initialise(f.concentration, f.species_configs["baseline_concentration"])
     initialise(f.forcing, 0)
     initialise(f.temperature, 0)
