@@ -132,6 +132,31 @@ def _ensure_disk_headroom(cache: Path, exclude_names: set[str] | None = None, mi
         pass
 
 
+def fetch_dataset_bytes_in_memory(filename: str, timeout: float = 120.0) -> bytes:
+    """
+    Download (and stream-gunzip if compressed) a dataset directly into RAM bytes
+    so NetCDF grids never exhaust ephemeral /tmp storage on serverless deployments.
+    """
+    key = filename
+    if filename not in DATASETS:
+        for k, meta in DATASETS.items():
+            if meta.get("extract_to") == filename:
+                key = k
+                break
+    meta = DATASETS.get(key)
+    if meta is None:
+        raise FileNotFoundError(f"Unknown dataset '{filename}'")
+
+    with _get_lock(key):
+        with httpx.Client(timeout=timeout, follow_redirects=True) as client:
+            resp = client.get(meta["url"])
+            resp.raise_for_status()
+            raw = resp.content
+        if "extract_to" in meta:
+            return gzip.decompress(raw)
+        return raw
+
+
 def ensure_dataset_file(filename: str, timeout: float = 120.0) -> Path:
     """
     Resolve a scientific dataset in cache_dir, fetching & stream-gunzipping on demand

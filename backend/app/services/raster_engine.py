@@ -12,10 +12,12 @@ import xarray as xr
 from PIL import Image
 from scipy.ndimage import gaussian_filter
 
-from app.config import get_settings
-from app.services.data_bootstrap import ensure_dataset_file
+from app.config import IS_VERCEL, get_settings
+from app.services.data_bootstrap import ensure_dataset_file, fetch_dataset_bytes_in_memory
 
 _nc_lock = threading.Lock()
+_mem_ds_lock = threading.Lock()
+_in_memory_datasets: dict[str, xr.Dataset] = {}
 
 # Harmonized scientific atlas palettes as RGBA stops [(t in 0..1, (R, G, B))]
 PALETTES: dict[str, dict[str, Any]] = {
@@ -165,28 +167,65 @@ def _normalize_lon_to_180(lons: np.ndarray) -> np.ndarray:
 
 @lru_cache(maxsize=4)
 def _open_netcdf_dataset(nc_path_str: str) -> xr.Dataset:
+    if nc_path_str.endswith("gpcp_precip.mon.mean.nc"):
+        return xr.open_dataset(nc_path_str, drop_variables=["time_bnds"])
     return xr.open_dataset(nc_path_str)
+
+
+def _open_in_memory_dataset(layer_id: str) -> xr.Dataset:
+    if layer_id in _in_memory_datasets:
+        return _in_memory_datasets[layer_id]
+    with _mem_ds_lock:
+        if layer_id in _in_memory_datasets:
+            return _in_memory_datasets[layer_id]
+        if layer_id == "gistemp_surface_temp_anomaly":
+            raw = fetch_dataset_bytes_in_memory("gistemp1200_GHCNv4_ERSSTv5.nc")
+            ds = xr.open_dataset(io.BytesIO(raw), engine="scipy")
+        elif layer_id == "gpcp_precipitation":
+            import netCDF4
+
+            raw = fetch_dataset_bytes_in_memory("gpcp_precip.mon.mean.nc")
+            nc = netCDF4.Dataset("gpcp_inmem.nc", mode="r", memory=raw)
+            ds = xr.open_dataset(xr.backends.NetCDF4DataStore(nc), drop_variables=["time_bnds"])
+        else:
+            raise KeyError(f"Unknown quantitative NetCDF layer: {layer_id}")
+        _in_memory_datasets[layer_id] = ds
+        return ds
 
 
 def _load_grid_meta(layer_id: str, auto_download: bool = True) -> tuple[xr.Dataset, str, float, float, str]:
     settings = get_settings()
     if layer_id == "gistemp_surface_temp_anomaly":
+        if layer_id in _in_memory_datasets:
+            return _in_memory_datasets[layer_id], "tempanomaly", -4.0, 4.0, "diverging_thermal"
         nc_path = settings.cache_dir / "gistemp1200_GHCNv4_ERSSTv5.nc"
-        if not nc_path.exists():
-            if not auto_download:
-                raise FileNotFoundError(f"GISTEMP NetCDF not cached at {nc_path}")
+        if nc_path.exists():
+            return _open_netcdf_dataset(str(nc_path)), "tempanomaly", -4.0, 4.0, "diverging_thermal"
+        if not auto_download:
+            raise FileNotFoundError(f"GISTEMP NetCDF not cached at {nc_path}")
+        if IS_VERCEL:
+            return _open_in_memory_dataset(layer_id), "tempanomaly", -4.0, 4.0, "diverging_thermal"
+        try:
             nc_path = ensure_dataset_file("gistemp1200_GHCNv4_ERSSTv5.nc")
-        ds = _open_netcdf_dataset(str(nc_path))
-        return ds, "tempanomaly", -4.0, 4.0, "diverging_thermal"
+            return _open_netcdf_dataset(str(nc_path)), "tempanomaly", -4.0, 4.0, "diverging_thermal"
+        except OSError:
+            return _open_in_memory_dataset(layer_id), "tempanomaly", -4.0, 4.0, "diverging_thermal"
 
     if layer_id == "gpcp_precipitation":
+        if layer_id in _in_memory_datasets:
+            return _in_memory_datasets[layer_id], "precip", 0.0, 14.0, "hydro_blues"
         nc_path = settings.cache_dir / "gpcp_precip.mon.mean.nc"
-        if not nc_path.exists():
-            if not auto_download:
-                raise FileNotFoundError(f"GPCP NetCDF not cached at {nc_path}")
+        if nc_path.exists():
+            return _open_netcdf_dataset(str(nc_path)), "precip", 0.0, 14.0, "hydro_blues"
+        if not auto_download:
+            raise FileNotFoundError(f"GPCP NetCDF not cached at {nc_path}")
+        if IS_VERCEL:
+            return _open_in_memory_dataset(layer_id), "precip", 0.0, 14.0, "hydro_blues"
+        try:
             nc_path = ensure_dataset_file("gpcp_precip.mon.mean.nc")
-        ds = _open_netcdf_dataset(str(nc_path))
-        return ds, "precip", 0.0, 14.0, "hydro_blues"
+            return _open_netcdf_dataset(str(nc_path)), "precip", 0.0, 14.0, "hydro_blues"
+        except OSError:
+            return _open_in_memory_dataset(layer_id), "precip", 0.0, 14.0, "hydro_blues"
 
     raise KeyError(f"Unknown quantitative NetCDF layer: {layer_id}")
 
@@ -538,13 +577,15 @@ def render_pattern_scaled_warming_tile(
     lon_2d = tile_lons[None, :]
     land_proxy = np.zeros_like(lon_2d)
     # Rough continental thermal sensitivity bands for spatial pattern illustration (never hides that it's pattern-scaled!)
-    settings = get_settings()
-    nc_path = settings.cache_dir / "gistemp1200_GHCNv4_ERSSTv5.nc"
-    if nc_path.exists():
+    gistemp_ds: xr.Dataset | None = None
+    try:
+        gistemp_ds, _, _, _, _ = _load_grid_meta("gistemp_surface_temp_anomaly", auto_download=False)
+    except Exception:
+        gistemp_ds = None
+    if gistemp_ds is not None:
         # Use actual recent 2015-2024 vs 1951-1980 GISTEMP observed warming pattern normalized to global mean
         with _nc_lock:
-            ds = _open_netcdf_dataset(str(nc_path))
-            recent = ds["tempanomaly"].isel(time=slice(-120, None)).mean(dim="time", skipna=True)
+            recent = gistemp_ds["tempanomaly"].isel(time=slice(-120, None)).mean(dim="time", skipna=True)
             src_lats = recent["lat"].values.astype(np.float64)
             src_lons = _normalize_lon_to_180(recent["lon"].values.astype(np.float64))
             vals = recent.values.astype(np.float64)
