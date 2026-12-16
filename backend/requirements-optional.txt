@@ -1,0 +1,6 @@
+# Optional heavy connectors & local test/migration tooling (install locally when needed)
+alembic==1.20.1
+pytest==9.2.0
+rasterio==1.5.2
+earthengine-api==1.7.57
+cdsapi==0.7.7
