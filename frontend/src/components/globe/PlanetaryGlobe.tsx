@@ -244,8 +244,17 @@ export function PlanetaryGlobe() {
         target: "baseline" | "scenario",
         splitDir: Cesium.SplitDirection
       ) => {
+        const yrs = activeScenarioResults.years_timebounds || [];
+        const yIdx = yrs.indexOf(futureGlobeYear);
+        const seriesArr = activeScenarioResults.series?.temperature_anomaly?.[target]?.median || [];
+        const fallbackDt =
+          yIdx >= 0 && yIdx < seriesArr.length
+            ? seriesArr[yIdx]
+            : target === "baseline"
+              ? activeScenarioResults.summary.baseline_end_temp_c
+              : activeScenarioResults.summary.scenario_end_temp_c;
         const provider = new Cesium.UrlTemplateImageryProvider({
-          url: `${API_BASE}/scenarios/${encodeURIComponent(activeScenarioId)}/spatial-tiles/${target}/{z}/{x}/{y}?year=${futureGlobeYear}&palette=inferno_warm`,
+          url: `${API_BASE}/scenarios/${encodeURIComponent(activeScenarioId)}/spatial-tiles/${target}/{z}/{x}/{y}?year=${futureGlobeYear}&palette=inferno_warm&delta_t=${fallbackDt.toFixed(3)}`,
           tilingScheme: new Cesium.WebMercatorTilingScheme(),
           maximumLevel: 6,
           credit: `Pattern-scaled approximation from FaIR (${target})`,

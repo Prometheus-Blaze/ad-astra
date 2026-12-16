@@ -102,11 +102,14 @@ def load_gibs_capabilities() -> dict[str, GibsLayerSpec]:
             logger.warning("Unable to load NASA GIBS WMTSCapabilities: %s", exc)
             return {}
 
-    root = ET.parse(caps_path).getroot()
     specs: dict[str, GibsLayerSpec] = {}
-    for layer in root.findall(".//wmts:Contents/wmts:Layer", WMTS_NS):
+    layer_tag = f"{{{WMTS_NS['wmts']}}}Layer"
+    for _event, layer in ET.iterparse(caps_path, events=("end",)):
+        if layer.tag != layer_tag:
+            continue
         ident_el = layer.find("ows:Identifier", WMTS_NS)
         if ident_el is None or not ident_el.text:
+            layer.clear()
             continue
         ident = ident_el.text.strip()
         title_el = layer.find("ows:Title", WMTS_NS)
@@ -179,6 +182,7 @@ def load_gibs_capabilities() -> dict[str, GibsLayerSpec]:
             cadence_days=main_cadence,
             temporal_resolution=res_label,
         )
+        layer.clear()
     return specs
 
 

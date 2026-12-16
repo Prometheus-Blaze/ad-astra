@@ -8,7 +8,12 @@ from dotenv import load_dotenv
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 PROJECT_ROOT = BASE_DIR.parent
-IS_VERCEL = bool(os.getenv("VERCEL") or os.getenv("VERCEL_ENV"))
+IS_VERCEL = bool(
+    os.getenv("VERCEL")
+    or os.getenv("VERCEL_ENV")
+    or os.getenv("VERCEL_REGION")
+    or os.getenv("AWS_LAMBDA_FUNCTION_NAME")
+)
 
 # Load .env if present (never hardcode secrets)
 load_dotenv(PROJECT_ROOT / ".env")
@@ -78,6 +83,11 @@ def get_settings() -> Settings:
     try:
         settings.data_dir.mkdir(parents=True, exist_ok=True)
     except OSError:
-        pass
-    settings.cache_dir.mkdir(parents=True, exist_ok=True)
+        settings.data_dir = Path("/tmp/terra_codex")
+        settings.data_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        settings.cache_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        settings.cache_dir = Path("/tmp/terra_codex/cache")
+        settings.cache_dir.mkdir(parents=True, exist_ok=True)
     return settings

@@ -309,6 +309,7 @@ export interface ScenarioRunRecord {
   created_at: string;
   completed_at?: string | null;
   error_message?: string | null;
+  results?: ScenarioResultsPayload | null;
 }
 
 export interface ProvenanceRecord {

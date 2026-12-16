@@ -221,6 +221,7 @@ class ScenarioStatusResponse(BaseModel):
     created_at: datetime
     completed_at: datetime | None = None
     error_message: str | None = None
+    results: dict[str, Any] | None = None
 
 
 class ProvenanceRecord(BaseModel):

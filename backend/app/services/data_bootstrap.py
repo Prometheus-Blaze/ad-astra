@@ -3,12 +3,22 @@ from __future__ import annotations
 import gzip
 import logging
 import shutil
+import threading
 from pathlib import Path
 import httpx
 
-from app.config import get_settings
+from app.config import IS_VERCEL, get_settings
 
 logger = logging.getLogger(__name__)
+_download_locks: dict[str, threading.Lock] = {}
+_locks_guard = threading.Lock()
+
+
+def _get_lock(key: str) -> threading.Lock:
+    with _locks_guard:
+        if key not in _download_locks:
+            _download_locks[key] = threading.Lock()
+        return _download_locks[key]
 
 
 DATASETS: dict[str, dict[str, str]] = {
@@ -96,6 +106,48 @@ def download_file_if_missing(url: str, target_path: Path, timeout: float = 120.0
         if tmp_path.exists():
             tmp_path.unlink(missing_ok=True)
         return False
+
+
+def ensure_dataset_file(filename: str, timeout: float = 120.0) -> Path:
+    """
+    Resolve a scientific dataset in cache_dir, fetching & gunzipping on demand
+    so ephemeral /tmp serverless environments (e.g. Vercel) work on cold start.
+    """
+    cache = get_settings().cache_dir
+    target = cache / filename
+    if target.exists() and target.stat().st_size > 128:
+        return target
+
+    # Map extracted .nc name back to its compressed catalog key when needed
+    key = filename
+    if filename not in DATASETS:
+        for k, meta in DATASETS.items():
+            if meta.get("extract_to") == filename:
+                key = k
+                break
+
+    meta = DATASETS.get(key)
+    if meta is None:
+        raise FileNotFoundError(f"Unknown dataset '{filename}' and file not in {cache}")
+
+    with _get_lock(key):
+        if target.exists() and target.stat().st_size > 128:
+            return target
+        raw_target = cache / key
+        ok = download_file_if_missing(meta["url"], raw_target, timeout=timeout)
+        if not ok:
+            raise FileNotFoundError(f"Failed to download {meta['description']} from {meta['url']}")
+        if "extract_to" in meta:
+            extracted_path = cache / meta["extract_to"]
+            if not extracted_path.exists() or extracted_path.stat().st_size < 1024:
+                tmp_out = extracted_path.with_suffix(extracted_path.suffix + ".part")
+                with gzip.open(raw_target, "rb") as gz_in, open(tmp_out, "wb") as out_f:
+                    shutil.copyfileobj(gz_in, out_f)
+                tmp_out.replace(extracted_path)
+            if IS_VERCEL and raw_target.exists():
+                raw_target.unlink(missing_ok=True)
+            return extracted_path
+        return raw_target
 
 
 def ensure_scientific_datasets(force: bool = False) -> dict[str, dict[str, str | bool]]:

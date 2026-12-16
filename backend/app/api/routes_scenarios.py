@@ -7,8 +7,9 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Response
 from sqlalchemy.orm import Session
 
+from app.config import IS_VERCEL
 from app.db.models import ScenarioRunRecord
-from app.db.session import SessionLocal, get_db
+from app.db.session import SessionLocal, get_db, init_db
 from app.schemas import ScenarioCreateRequest, ScenarioStatusResponse
 from app.services.climate_model_service import BASELINE_PATHWAY_META, run_fair_climate_scenario
 from app.services.raster_engine import render_pattern_scaled_warming_tile
@@ -17,6 +18,7 @@ router = APIRouter(prefix="/scenarios", tags=["Climate Scenario Laboratory (FaIR
 
 
 def _execute_scenario_job(scenario_id: str, req_data: dict) -> None:
+    init_db()
     db = SessionLocal()
     try:
         rec = db.get(ScenarioRunRecord, scenario_id)
@@ -105,12 +107,13 @@ def create_scenario(
     db.commit()
     db.refresh(rec)
 
-    if sync:
+    if sync or IS_VERCEL:
         _execute_scenario_job(scenario_id, params)
         db.refresh(rec)
     else:
         background_tasks.add_task(_execute_scenario_job, scenario_id, params)
 
+    parsed_results = json.loads(rec.results_json) if (sync or IS_VERCEL) and rec.results_json else None
     return ScenarioStatusResponse(
         id=rec.id,
         name=rec.name,
@@ -123,6 +126,7 @@ def create_scenario(
         created_at=rec.created_at,
         completed_at=rec.completed_at,
         error_message=rec.error_message,
+        results=parsed_results,
     )
 
 
@@ -173,6 +177,7 @@ def get_scenario_spatial_tile(
     y: int,
     year: int = Query(default=2100),
     palette: str = Query(default="inferno_warm"),
+    delta_t: float | None = Query(default=None, ge=-5.0, le=15.0),
     db: Session = Depends(get_db),
 ):
     """
@@ -182,13 +187,15 @@ def get_scenario_spatial_tile(
     if target not in ("baseline", "scenario"):
         raise HTTPException(status_code=400, detail="target must be 'baseline' or 'scenario'")
     rec = db.get(ScenarioRunRecord, scenario_id)
-    if rec is None or not rec.results_json:
+    if rec is not None and rec.results_json:
+        results = json.loads(rec.results_json)
+        years = results["years_timebounds"]
+        idx = years.index(year) if year in years else len(years) - 1
+        dt = float(results["series"]["temperature_anomaly"][target]["median"][idx])
+    elif delta_t is not None:
+        dt = float(delta_t)
+    else:
         raise HTTPException(status_code=404, detail="Completed scenario results not found")
-
-    results = json.loads(rec.results_json)
-    years = results["years_timebounds"]
-    idx = years.index(year) if year in years else len(years) - 1
-    dt = results["series"]["temperature_anomaly"][target]["median"][idx]
     png_bytes = render_pattern_scaled_warming_tile(global_delta_t_c=float(dt), z=z, x=x, y=y, palette_id=palette)
     return Response(
         content=png_bytes,

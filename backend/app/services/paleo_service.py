@@ -9,23 +9,69 @@ from typing import Any
 
 import httpx
 import numpy as np
-from PIL import Image
-from rasterio.features import rasterize
-from rasterio.transform import from_bounds
+from PIL import Image, ImageDraw
 from scipy.ndimage import distance_transform_edt, gaussian_filter
-from shapely.geometry import shape
+from shapely.geometry import GeometryCollection, MultiPolygon, Polygon, shape
 
 from app.config import get_settings
 from app.schemas import EpistemicType, PaleoLayerSummary, PaleoPeriod, PaleoTimeseriesBundle
-from app.services.data_bootstrap import download_file_if_missing
+from app.services.data_bootstrap import download_file_if_missing, ensure_dataset_file
 from app.services.raster_engine import tile_xy_to_lat_lon_grid
 
 logger = logging.getLogger(__name__)
 
 
+def _rasterize_geometries(geoms: list[Any], out_shape: tuple[int, int]) -> np.ndarray:
+    """
+    Rasterize Shapely geometries in plate carree [-180, 180] x [-90, 90] coordinates
+    using pure Pillow + Shapely (no GDAL/rasterio C++ binary dependency).
+    """
+    H, W = out_shape
+    img = Image.new("L", (W, H), 0)
+    draw = ImageDraw.Draw(img)
+
+    def _to_px(coords: Any) -> list[tuple[float, float]]:
+        return [((lon + 180.0) / 360.0 * W, (90.0 - lat) / 180.0 * H) for lon, lat, *_ in coords]
+
+    def _draw_poly(poly: Polygon) -> None:
+        if poly.is_empty:
+            return
+        ext = _to_px(poly.exterior.coords)
+        if len(ext) >= 3:
+            draw.polygon(ext, fill=1, outline=1)
+        for interior in poly.interiors:
+            hole = _to_px(interior.coords)
+            if len(hole) >= 3:
+                draw.polygon(hole, fill=0)
+
+    def _walk(g: Any) -> None:
+        if g is None or g.is_empty:
+            return
+        if isinstance(g, Polygon):
+            _draw_poly(g)
+        elif isinstance(g, (MultiPolygon, GeometryCollection)):
+            for sub in g.geoms:
+                _walk(sub)
+
+    for g in geoms:
+        _walk(g)
+    return np.array(img, dtype=np.uint8)
+
+
 @lru_cache(maxsize=1)
 def _parse_epica_records() -> dict[str, list[dict[str, float]]]:
     """Parse real NOAA NCEI EPICA Dome C 800 kyr ice core CO2, CH4, and Temperature records."""
+    # Ensure files exist in ephemeral serverless cache if needed
+    for epica_file in (
+        "edc3-composite-co2-2008-noaa.txt",
+        "edc-ch4-2008-noaa.txt",
+        "edc3deuttemp2007.txt",
+    ):
+        try:
+            ensure_dataset_file(epica_file, timeout=45.0)
+        except Exception as exc:
+            logger.warning("EPICA dataset %s unavailable on demand: %s", epica_file, exc)
+
     cache = get_settings().cache_dir
 
     # 1. CO2 (edc3-composite-co2-2008-noaa.txt: gas_ageBP \t CO2)
@@ -685,23 +731,15 @@ def _build_paleo_atlas_array(period_id: str) -> np.ndarray:
         return np.array(Image.open(cached_png).convert("RGB"), dtype=np.uint8)
 
     H, W = 720, 1440
-    transform = from_bounds(-180.0, -90.0, 180.0, 90.0, W, H)
 
     coast_geojson = get_paleo_coastlines_geojson(period_id)
     coast_shapes = [
-        (shape(feat["geometry"]), 1)
+        shape(feat["geometry"])
         for feat in coast_geojson.get("features", [])
         if feat.get("geometry")
     ]
     if coast_shapes:
-        land_mask = rasterize(
-            coast_shapes,
-            out_shape=(H, W),
-            transform=transform,
-            fill=0,
-            all_touched=True,
-            dtype="uint8",
-        ).astype(bool)
+        land_mask = _rasterize_geometries(coast_shapes, out_shape=(H, W)).astype(bool)
     else:
         land_mask = np.zeros((H, W), dtype=bool)
 
@@ -780,14 +818,14 @@ def _build_paleo_atlas_array(period_id: str) -> np.ndarray:
         if not geom:
             continue
         if kind == "ice_sheet":
-            ice_geoms.append((shape(geom), 1))
+            ice_geoms.append(shape(geom))
         elif kind == "vegetation":
-            veg_geoms.append((shape(geom), 1))
+            veg_geoms.append(shape(geom))
     if ice_geoms:
-        raw_ice = rasterize(ice_geoms, out_shape=(H, W), transform=transform, fill=0, all_touched=True, dtype="uint8").astype(np.float32)
+        raw_ice = _rasterize_geometries(ice_geoms, out_shape=(H, W)).astype(np.float32)
         ice_poly_mask = gaussian_filter(raw_ice, sigma=2.2)
     if veg_geoms:
-        raw_veg = rasterize(veg_geoms, out_shape=(H, W), transform=transform, fill=0, all_touched=True, dtype="uint8").astype(np.float32)
+        raw_veg = _rasterize_geometries(veg_geoms, out_shape=(H, W)).astype(np.float32)
         veg_poly_mask = gaussian_filter(raw_veg, sigma=3.5)
 
     if period_id in ("late_cretaceous", "petm", "early_eocene"):

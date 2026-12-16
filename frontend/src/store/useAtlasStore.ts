@@ -572,6 +572,24 @@ export const useAtlasStore = create<AtlasState>((set, get) => ({
       const created = await api.createScenario(get().scenarioDraft, false);
       set({ activeScenarioId: created.id });
 
+      if (created.status === "completed" && created.results) {
+        const item: SavedScenarioItem = {
+          id: created.id,
+          name: created.name,
+          parameters: created.parameters,
+          results: created.results,
+        };
+        set({
+          scenarioRunning: false,
+          activeScenarioResults: created.results,
+          savedScenarios: [
+            item,
+            ...get().savedScenarios.filter((s) => s.id !== created.id),
+          ],
+        });
+        return;
+      }
+
       // Poll cleanly until FaIR background job completes
       for (let attempt = 0; attempt < 90; attempt++) {
         await new Promise((r) => setTimeout(r, 450));

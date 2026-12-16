@@ -12,6 +12,7 @@ from PIL import Image
 from scipy.ndimage import gaussian_filter
 
 from app.config import get_settings
+from app.services.data_bootstrap import ensure_dataset_file
 
 # Harmonized scientific atlas palettes as RGBA stops [(t in 0..1, (R, G, B))]
 PALETTES: dict[str, dict[str, Any]] = {
@@ -164,28 +165,32 @@ def _open_netcdf_dataset(nc_path_str: str) -> xr.Dataset:
     return xr.open_dataset(nc_path_str)
 
 
-def _load_grid_meta(layer_id: str) -> tuple[xr.Dataset, str, float, float, str]:
+def _load_grid_meta(layer_id: str, auto_download: bool = True) -> tuple[xr.Dataset, str, float, float, str]:
     settings = get_settings()
     if layer_id == "gistemp_surface_temp_anomaly":
         nc_path = settings.cache_dir / "gistemp1200_GHCNv4_ERSSTv5.nc"
         if not nc_path.exists():
-            raise FileNotFoundError(f"GISTEMP NetCDF not found at {nc_path}")
+            if not auto_download:
+                raise FileNotFoundError(f"GISTEMP NetCDF not cached at {nc_path}")
+            nc_path = ensure_dataset_file("gistemp1200_GHCNv4_ERSSTv5.nc")
         ds = _open_netcdf_dataset(str(nc_path))
         return ds, "tempanomaly", -4.0, 4.0, "diverging_thermal"
 
     if layer_id == "gpcp_precipitation":
         nc_path = settings.cache_dir / "gpcp_precip.mon.mean.nc"
         if not nc_path.exists():
-            raise FileNotFoundError(f"GPCP NetCDF not found at {nc_path}")
+            if not auto_download:
+                raise FileNotFoundError(f"GPCP NetCDF not cached at {nc_path}")
+            nc_path = ensure_dataset_file("gpcp_precip.mon.mean.nc")
         ds = _open_netcdf_dataset(str(nc_path))
         return ds, "precip", 0.0, 14.0, "hydro_blues"
 
     raise KeyError(f"Unknown quantitative NetCDF layer: {layer_id}")
 
 
-@lru_cache(maxsize=4)
-def get_netcdf_available_dates(layer_id: str) -> list[str]:
-    ds, _, _, _, _ = _load_grid_meta(layer_id)
+@lru_cache(maxsize=8)
+def get_netcdf_available_dates(layer_id: str, auto_download: bool = True) -> list[str]:
+    ds, _, _, _, _ = _load_grid_meta(layer_id, auto_download=auto_download)
     times = ds["time"].values
     out: list[str] = []
     for t in times:

@@ -26,4 +26,5 @@ frontend/public/cesium/
 backend/data/cache/
 backend/data/*.db
 backend/data/*.sqlite
+.vercel/
 *.log

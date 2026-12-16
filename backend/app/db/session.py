@@ -19,11 +19,19 @@ engine = create_engine(
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
 
+_db_initialized = False
+
+
 def init_db() -> None:
+    global _db_initialized
+    if _db_initialized:
+        return
     Base.metadata.create_all(bind=engine)
+    _db_initialized = True
 
 
 def get_db():
+    init_db()
     db: Session = SessionLocal()
     try:
         yield db

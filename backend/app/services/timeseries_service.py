@@ -16,6 +16,7 @@ from app.schemas import (
     TimeSeriesResponse,
 )
 from app.services.catalog_service import get_layer_by_id
+from app.services.data_bootstrap import ensure_dataset_file
 from app.services.gibs_service import load_gibs_capabilities, resolve_gibs_date
 from app.services.catalog_service import GIBS_LAYER_MAP
 from app.services.raster_engine import (
@@ -28,9 +29,7 @@ logger = logging.getLogger(__name__)
 
 
 def _parse_noaa_gml_csv(filename: str) -> list[TimeSeriesPoint]:
-    path = get_settings().cache_dir / filename
-    if not path.exists():
-        raise FileNotFoundError(f"NOAA GML file missing: {filename}")
+    path = ensure_dataset_file(filename)
     points: list[TimeSeriesPoint] = []
     with open(path, "r", encoding="utf-8") as fp:
         reader = csv.reader(l for l in fp if l.strip() and not l.startswith("#"))
@@ -63,9 +62,7 @@ def _parse_noaa_gml_csv(filename: str) -> list[TimeSeriesPoint]:
 
 @lru_cache(maxsize=2)
 def _parse_nsidc_daily_csv(filename: str) -> list[dict[str, Any]]:
-    path = get_settings().cache_dir / filename
-    if not path.exists():
-        raise FileNotFoundError(f"NSIDC file missing: {filename}")
+    path = ensure_dataset_file(filename)
     rows: list[dict[str, Any]] = []
     with open(path, "r", encoding="utf-8") as fp:
         lines = fp.readlines()
@@ -94,9 +91,7 @@ def _parse_nsidc_daily_csv(filename: str) -> list[dict[str, Any]]:
 
 
 def _parse_gistemp_global_csv() -> list[TimeSeriesPoint]:
-    path = get_settings().cache_dir / "GLB.Ts+dSST.csv"
-    if not path.exists():
-        raise FileNotFoundError("GLB.Ts+dSST.csv missing")
+    path = ensure_dataset_file("GLB.Ts+dSST.csv")
     points: list[TimeSeriesPoint] = []
     with open(path, "r", encoding="utf-8") as fp:
         lines = fp.readlines()

@@ -12,6 +12,7 @@ from fair.io import read_properties
 
 from app.config import get_settings
 from app.schemas import ScenarioCreateRequest
+from app.services.data_bootstrap import ensure_dataset_file
 
 logger = logging.getLogger(__name__)
 
@@ -55,11 +56,8 @@ RESTORATION_PARAMS = {
 
 @lru_cache(maxsize=1)
 def _load_calibrated_ensemble_files() -> tuple[pd.DataFrame, str]:
-    cache = get_settings().cache_dir
-    params_path = cache / "calibrated_constrained_parameters_calibration1.4.1.csv"
-    species_path = cache / "species_configs_properties_calibration1.4.1.csv"
-    if not params_path.exists() or not species_path.exists():
-        raise FileNotFoundError("FaIR AR6 calibration CSV files are missing from data cache.")
+    params_path = ensure_dataset_file("calibrated_constrained_parameters_calibration1.4.1.csv")
+    species_path = ensure_dataset_file("species_configs_properties_calibration1.4.1.csv")
     df_configs = pd.read_csv(params_path, index_col=0)
     return df_configs, str(species_path)
 

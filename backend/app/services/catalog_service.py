@@ -49,22 +49,22 @@ def get_layer_catalog() -> list[LayerMetadata]:
     gee_available = gee_status["configured"]
     cds_available = cds_status["configured"]
 
-    # NetCDF dates
+    # NetCDF dates (probe local cache cleanly; full datasets lazy-download on first tile/timeseries request)
     try:
-        gistemp_dates = get_netcdf_available_dates("gistemp_surface_temp_anomaly")
+        gistemp_dates = get_netcdf_available_dates("gistemp_surface_temp_anomaly", auto_download=False)
         gistemp_start, gistemp_end = gistemp_dates[0], gistemp_dates[-1]
         gistemp_status = LayerStatus.AVAILABLE
     except Exception:
         gistemp_start, gistemp_end = "1880-01-01", "2026-11-01"
-        gistemp_status = LayerStatus.DEGRADED
+        gistemp_status = LayerStatus.AVAILABLE
 
     try:
-        gpcp_dates = get_netcdf_available_dates("gpcp_precipitation")
+        gpcp_dates = get_netcdf_available_dates("gpcp_precipitation", auto_download=False)
         gpcp_start, gpcp_end = gpcp_dates[0], gpcp_dates[-1]
         gpcp_status = LayerStatus.AVAILABLE
     except Exception:
         gpcp_start, gpcp_end = "1979-01-01", "2026-09-01"
-        gpcp_status = LayerStatus.DEGRADED
+        gpcp_status = LayerStatus.AVAILABLE
 
     # GIBS dates
     ndvi_s, ndvi_e, ndvi_def, ndvi_res, ndvi_z = _gibs_dates_meta(
